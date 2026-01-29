@@ -1,0 +1,121 @@
+#!/bin/bash
+
+# ===============================
+# CONFIG
+# ===============================
+RESOLUTION="1920x1080"
+FPS="60"
+FORMAT="mjpeg"
+
+WINDOW_SIZE="1920x1080"
+WINDOW_POS="+100+100"
+
+# ===============================
+# DETECT VALID VIDEO NODES
+# ===============================
+VALID_DEVICES=()
+DEVICE_NAMES=()
+CURRENT_NAME=""
+
+while IFS= read -r line; do
+  if [[ "$line" != *"/dev/video"* ]]; then
+    CURRENT_NAME="$line"
+  else
+    DEV=$(echo "$line" | xargs)
+    if v4l2-ctl --device="$DEV" --list-formats-ext 2>/dev/null | grep -q "\["; then
+      VALID_DEVICES+=("$DEV")
+      DEVICE_NAMES+=("$CURRENT_NAME")
+    fi
+  fi
+done < <(v4l2-ctl --list-devices)
+
+[ ${#VALID_DEVICES[@]} -eq 0 ] && echo "❌ No valid video capture devices found" && exit 1
+
+# ===============================
+# VIDEO MENU
+# ===============================
+echo "=== Capture Card (VIDEO) ==="
+for i in "${!VALID_DEVICES[@]}"; do
+  echo "[$i] ${DEVICE_NAMES[$i]} → ${VALID_DEVICES[$i]}"
+done
+
+echo
+read -rp "Select video device: " IDX
+VIDEO_DEV="${VALID_DEVICES[$IDX]}"
+
+[ -z "$VIDEO_DEV" ] && echo "❌ Invalid selection" && exit 1
+
+# ===============================
+# DETECT AUDIO SOURCE (Generic - Pulse)
+# ===============================
+mapfile -t AUDIO_DEVICES < <(
+  pactl list short sources
+)
+
+if [ ${#AUDIO_DEVICES[@]} -eq 0 ]; then
+  echo
+  echo "⚠️  No audio sources detected (Pulse)"
+else
+  echo
+  echo "=== Capture Card (AUDIO) ==="
+  for i in "${!AUDIO_DEVICES[@]}"; do
+    echo "[$i] ${AUDIO_DEVICES[$i]}"
+  done
+
+  echo
+  read -rp "Select audio source (empty = no audio): " AIDX
+
+  AUDIO_SRC=""
+  if [[ -n "$AIDX" ]]; then
+    AUDIO_SRC=$(echo "${AUDIO_DEVICES[$AIDX]}" | awk '{print $2}')
+  fi
+fi
+
+# ===============================
+# INFO
+# ===============================
+echo
+echo "▶ Video : $VIDEO_DEV"
+echo "▶ Audio : ${AUDIO_SRC:-DISABLED}"
+echo "▶ Mode  : ${RESOLUTION}@${FPS} (${FORMAT})"
+sleep 0.5
+
+# ===============================
+# ENABLE AUDIO LOOPBACK
+# ===============================
+LOOPBACK_ID=""
+
+if [[ -n "$AUDIO_SRC" ]]; then
+  LOOPBACK_ID=$(pactl load-module module-loopback source="$AUDIO_SRC" latency_msec=20)
+  echo "🔊 Audio loopback enabled (module id: $LOOPBACK_ID)"
+fi
+
+# ===============================
+# RUN VIDEO (mpv)
+# ===============================
+if [[ -n "$AUDIO_SRC" ]]; then
+  mpv av://v4l2:$VIDEO_DEV \
+    --demuxer-lavf-o=video_size=$RESOLUTION,framerate=$FPS,input_format=$FORMAT \
+    --profile=low-latency \
+    --no-cache \
+    --video-sync=display-resample \
+    --audio-device=pipewire/$AUDIO_SRC \
+    --autofit=$WINDOW_SIZE \
+    --geometry=$WINDOW_POS
+else
+  mpv av://v4l2:$VIDEO_DEV \
+    --demuxer-lavf-o=video_size=$RESOLUTION,framerate=$FPS,input_format=$FORMAT \
+    --profile=low-latency \
+    --no-cache \
+    --video-sync=display-resample \
+    --autofit=$WINDOW_SIZE \
+    --geometry=$WINDOW_POS
+fi
+
+# ===============================
+# CLEANUP
+# ===============================
+if [[ -n "$LOOPBACK_ID" ]]; then
+  pactl unload-module "$LOOPBACK_ID"
+  echo "🔇 Audio loopback disabled"
+fi
